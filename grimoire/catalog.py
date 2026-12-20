@@ -7,9 +7,12 @@ import re
 import sqlite3
 import threading
 import time
+from uuid import uuid4
 
 from PIL import Image
 from .metadata import EXTENSIONS, MAX_BYTES, inspect, search_term
+from .prompts import extract_artists
+from .variants import StyleIndex
 
 
 KEY = re.compile(r'[a-f0-9]{64}\Z')
@@ -59,6 +62,13 @@ CREATE TABLE IF NOT EXISTS style_numbers (
     PRIMARY KEY(style, version),
     UNIQUE(version, ordinal)
 );
+CREATE TABLE IF NOT EXISTS style_aliases (
+    style TEXT NOT NULL, version TEXT NOT NULL, entry TEXT NOT NULL UNIQUE,
+    PRIMARY KEY(style, version)
+);
+CREATE TABLE IF NOT EXISTS style_groups (
+    entry TEXT PRIMARY KEY, cluster TEXT NOT NULL
+);
 '''
 
 NUMBER_UNNAMED_STYLES = '''
@@ -81,16 +91,18 @@ WITH locations AS (
     FROM files WHERE root=? GROUP BY digest
 ), library AS (
     SELECT assets.*, locations.present, locations.changed,
+           COALESCE(sa.entry,assets.style_key) AS style_id,
            nai_version(assets.model, assets.tool) AS model_version,
            ti.removed AS image_removed, ts.removed AS style_removed
     FROM locations JOIN assets USING(digest)
+    LEFT JOIN style_aliases sa ON sa.style=assets.style_key AND sa.version=nai_version(assets.model,assets.tool)
     LEFT JOIN trash ti ON ti.kind='image' AND ti.key=assets.digest
-    LEFT JOIN trash ts ON ts.kind='style' AND ts.key=assets.style_key
+    LEFT JOIN trash ts ON ts.kind='style' AND ts.key=COALESCE(sa.entry,assets.style_key)
 )
 '''
 
 CARD = '''digest, model, model_version, tool, width, height, SUBSTR(positive,1,160) AS excerpt,
-          has_prompt, present, changed, style_key'''
+          has_prompt, present, changed, style_id AS style_key'''
 ORDER = 'present DESC, changed DESC, digest'
 COVER_ORDER = '''present DESC, (digest=COALESCE(e.cover,'')) DESC, reference ASC,
                  (width*height) DESC, digest'''
@@ -150,6 +162,43 @@ def where(clauses):
     return ' WHERE ' + ' AND '.join(clauses) if clauses else ''
 
 
+def assign_model_ids(connection, style=None, *, legacy=False):
+    """Only a second model needs an alias. Keep exact hashes and ordinals intact."""
+    rows = connection.execute('''
+        SELECT n.style, n.version FROM style_numbers n
+        LEFT JOIN style_aliases a USING(style, version)
+        WHERE a.entry IS NULL AND (? IS NULL OR n.style=?)
+        AND EXISTS (SELECT 1 FROM style_numbers first
+                    WHERE first.style=n.style AND first.rowid<n.rowid)
+        ''', (style, style)).fetchall()
+    for original, version in rows:
+        entry = uuid4().hex + uuid4().hex
+        connection.execute('INSERT INTO style_aliases VALUES (?,?,?)', (original, version, entry))
+        if legacy:
+            # Previous releases shared edit/trash state across models.
+            connection.execute('''INSERT INTO edits
+                SELECT kind, ?, title, notes, favorite, cover FROM edits WHERE kind='style' AND key=?''',
+                (entry, original))
+            connection.execute('''INSERT INTO trash
+                SELECT kind, ?, removed FROM trash WHERE kind='style' AND key=?''', (entry, original))
+
+
+def repair_artist_numbers(connection):
+    """One-time, index-only repair. Never replace an existing recipe or rescan media."""
+    flag = 'artist_numeric_suffix_v1'
+    if connection.execute('SELECT 1 FROM preferences WHERE name=?', (flag,)).fetchone():
+        return False
+    rows = connection.execute('''SELECT digest, positive FROM assets
+        WHERE tool='NovelAI' AND style_key='' AND positive LIKE '%artist:%' AND instr(positive,'::')>0''').fetchall()
+    for digest, positive in rows:
+        key, expression = extract_artists(positive)
+        if key:
+            connection.execute("UPDATE assets SET style_key=?,artist_text=? WHERE digest=? AND style_key=''",
+                               (key, expression, digest))
+    connection.execute('INSERT INTO preferences VALUES (?,?)', (flag, '1'))
+    return True
+
+
 class Catalog:
     def __init__(self, location, known_originals=None, *, fixed_source=None, source_marker=''):
         self.location = location
@@ -158,11 +207,16 @@ class Catalog:
         self.location.parent.mkdir(parents=True, exist_ok=True)
         self.default = default_source(known_originals)
         self.lock = threading.Lock()
+        self.style_lock = threading.Lock()
+        self.style_cache = None
         self.progress = {'phase': 'idle'}
         with self.db() as connection:
             connection.execute('PRAGMA journal_mode=WAL')
             connection.executescript(SCHEMA)
+            connection.execute('BEGIN IMMEDIATE')
+            legacy = repair_artist_numbers(connection)
             connection.execute(NUMBER_UNNAMED_STYLES)
+            assign_model_ids(connection, legacy=legacy)
 
     @contextmanager
     def db(self):
@@ -176,6 +230,9 @@ class Catalog:
             with connection:
                 yield connection
         finally:
+            if connection.total_changes:
+                with self.style_lock:
+                    self.style_cache = None
             connection.close()
 
     def get_source(self, connection):
@@ -216,11 +273,11 @@ class Catalog:
             root = source['originals']
             result = connection.execute(LIBRARY + '''
                 SELECT COUNT(*) AS images,
-                       COUNT(DISTINCT NULLIF(style_key,'')) FILTER (WHERE style_removed IS NULL) AS styles,
                        COALESCE(SUM(has_prompt),0) AS with_prompt,
                        COALESCE(SUM(1-present),0) AS unavailable FROM library WHERE image_removed IS NULL
                 ''', (root,)).fetchone()
-        return {'source': source, 'progress': progress, 'models': list(NAI_VERSIONS), 'counts': dict(result),
+            counts = dict(result, styles=len(self._style_index(connection).groups))
+        return {'source': source, 'progress': progress, 'models': list(NAI_VERSIONS), 'counts': counts,
                 'gallery_page_sizes': GALLERY_PAGE_SIZES, 'source_available': self.source_available(root),
                 'source_locked': self.fixed_source is not None}
 
@@ -291,10 +348,12 @@ class Catalog:
                                 connection.execute(f'INSERT OR IGNORE INTO assets ({columns}) VALUES ({placeholders})', tuple(asset.values()))
                                 if asset['style_key']:
                                     version = nai_version(asset['model'], asset['tool'])
-                                    connection.execute('''
+                                    numbered = connection.execute('''
                                         INSERT OR IGNORE INTO style_numbers (style, version, ordinal)
                                         SELECT ?, ?, COALESCE(MAX(ordinal), 0) + 1 FROM style_numbers WHERE version=?
                                         ''', (asset['style_key'], version, version))
+                                    if numbered.rowcount:
+                                        assign_model_ids(connection, asset['style_key'])
                                 connection.execute('INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,1)',
                                                    (root, relative, digest, after.st_size, after.st_mtime_ns))
                             counters['added'] += digest not in known
@@ -333,7 +392,7 @@ class Catalog:
             if mode == 'pending':
                 clauses.append('has_prompt=0')
             if style:
-                clauses.append('style_key=?')
+                clauses.append('style_id=?')
                 args.append(style)
             body = " FROM library LEFT JOIN edits e ON e.kind='image' AND e.key=digest" + where(clauses)
             count = connection.execute(LIBRARY + 'SELECT COUNT(*)' + body, args).fetchone()[0]
@@ -344,54 +403,79 @@ class Catalog:
                 (*args, page_size, (page - 1) * page_size))
             return self.page(rows, count, page, page_size)
 
+    def _style_rows(self, connection, root, *, trash=False):
+        visible = 'style_removed IS NOT NULL' if trash else 'image_removed IS NULL AND style_removed IS NULL'
+        # Only one recipe and one cover per exact version leave SQLite.
+        return connection.execute(LIBRARY + f'''
+            , ranked AS (
+                SELECT style_id, digest, present, changed, style_removed, model_version,
+                       ROW_NUMBER() OVER (PARTITION BY style_id ORDER BY {COVER_ORDER}) AS rank,
+                       COUNT(*) OVER (PARTITION BY style_id) AS matches,
+                       MAX(changed) OVER (PARTITION BY style_id) AS last_seen
+                FROM library LEFT JOIN edits e ON e.kind='style' AND e.key=style_id
+                WHERE style_key!='' AND {visible}
+            )
+            SELECT digest, model, model_version, tool, width, height, present, changed, style_id AS style_key,
+                   artist_text, style_removed, positive, assets.style_key AS original_key,
+                   COALESCE(e.cover,'') AS pinned, n.ordinal AS style_ordinal,
+                   style_name(model_version,n.ordinal) AS default_title, g.cluster,
+                   COALESCE(e.title,'') AS title, COALESCE(e.notes,'') AS notes, COALESCE(e.favorite,0) AS favorite,
+                   matches, matches AS model_matches, last_seen
+            FROM ranked JOIN assets USING(digest)
+            LEFT JOIN edits e ON e.kind='style' AND e.key=style_id
+            LEFT JOIN style_numbers n ON n.style=assets.style_key AND n.version=model_version
+            LEFT JOIN style_groups g ON g.entry=style_id
+            WHERE rank=1 ORDER BY style_removed DESC, model_version, n.ordinal, style_id
+            ''', (root,))
+
+    def _style_index(self, connection):
+        root = self.get_source(connection)['originals']
+        with self.style_lock:
+            if self.style_cache is None or self.style_cache[0] != root:
+                self.style_cache = root, StyleIndex(self._style_rows(connection, root))
+            return self.style_cache[1]
+
     def styles(self, query='', model='', mode='', page=1, style='', in_trash=False):
         with self.db() as connection:
-            root = self.get_source(connection)['originals']
-            args = [root]
-            clauses, terms = conditions(
-                query, "artist_text||' '||model||' '||COALESCE(NULLIF(e.title,''),style_name(model_version,n.ordinal))||' '||COALESCE(e.notes,'')"
-            )
-            clauses.append("style_key!=''")
             if in_trash:
-                clauses.append('style_removed IS NOT NULL')
+                root = self.get_source(connection)['originals']
+                rows = [{k: r[k] for k in ('style_key', 'digest', 'present', 'title', 'default_title', 'artist_text')}
+                        for r in self._style_rows(connection, root, trash=True)]
             else:
-                clauses.extend(('image_removed IS NULL', 'style_removed IS NULL'))
-            args.extend(terms)
-            if model:
-                clauses.append('model_version=?' if model in NAI_VERSIONS else 'model=?')
-                args.append(model)
-            if mode == 'favorite':
-                clauses.append('e.favorite=1')
-            if style:
-                clauses.append('style_key=?')
-                args.append(style)
-            body = (" FROM library LEFT JOIN edits e ON e.kind='style' AND e.key=style_key"
-                    " LEFT JOIN style_numbers n ON n.style=style_key AND n.version=model_version") + where(clauses)
-            count = connection.execute(LIBRARY + 'SELECT COUNT(DISTINCT style_key)' + body, args).fetchone()[0]
-            page = min(page, max(1, (count + PAGE_SIZE - 1) // PAGE_SIZE))
-            order = 'style_removed DESC, style_key' if in_trash else 'favorite DESC, last_seen DESC, style_key'
-            rows = connection.execute(LIBRARY + f'''
-                , ranked AS (
-                    SELECT {CARD}, artist_text, style_removed, COALESCE(e.cover,'') AS pinned,
-                    style_name(model_version,n.ordinal) AS default_title,
-                    COALESCE(e.title,'') AS title, COALESCE(e.notes,'') AS notes, COALESCE(e.favorite,0) AS favorite,
-                    COUNT(*) OVER (PARTITION BY style_key) AS matches,
-                    COUNT(*) OVER (PARTITION BY style_key, model_version) AS model_matches,
-                    MAX(changed) OVER (PARTITION BY style_key) AS last_seen,
-                    ROW_NUMBER() OVER (PARTITION BY style_key ORDER BY {COVER_ORDER}) AS rank
-                    {body}
-                )
-                SELECT * FROM ranked WHERE rank=1
-                ORDER BY {order} LIMIT ? OFFSET ?
-                ''', (*args, PAGE_SIZE, (page - 1) * PAGE_SIZE))
-            result = self.page(rows, count, page)
-            if style and result['items']:
-                result['models'] = [dict(row) for row in connection.execute(LIBRARY + '''
-                    SELECT model_version AS model, COUNT(*) AS matches FROM library
-                    WHERE style_key=? AND image_removed IS NULL AND model_version!=''
-                    GROUP BY model_version ORDER BY model_version
-                    ''', (root, style))]
-            return result
+                index = self._style_index(connection)
+                if style:
+                    result = index.detail(style, model)
+                    return dict(result, items=[result['entry']], total=1, page=1, page_size=PAGE_SIZE)
+                rows = list(index.select(query, model, mode, ALIASES))
+        count = len(rows)
+        page = min(page, max(1, (count + PAGE_SIZE - 1) // PAGE_SIZE))
+        return self.page(rows[(page - 1) * PAGE_SIZE:page * PAGE_SIZE], count, page)
+
+    def change_group(self, action, key, other=None):
+        if action not in ('merge', 'split', 'auto') or not isinstance(key, str) or not KEY.fullmatch(key):
+            raise ValueError('画师串操作无效')
+        with self.db() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            index = self._style_index(connection)
+            if key not in index.rows:
+                raise LookupError('画师串未入典')
+            group = index.group_of[key]
+            if action == 'auto':
+                connection.executemany('DELETE FROM style_groups WHERE entry=?', [(k,) for k in group])
+            else:
+                if action == 'merge':
+                    if (not isinstance(other, str) or other not in index.rows
+                            or index.group_of[other][0] not in index.related.get(group[0], {})):
+                        raise ValueError('请选择另一组同模型的相似画师串')
+                    members = group + index.group_of[other]
+                else:
+                    if len(group) == 1:
+                        raise ValueError('这条画师串已经单独展示')
+                    members = (key,)
+                cluster = uuid4().hex
+                connection.executemany('INSERT OR REPLACE INTO style_groups VALUES (?,?)',
+                                       [(k, cluster) for k in members])
+        return {'ok': True}
 
     @staticmethod
     def page(rows, count, page, page_size=PAGE_SIZE):
@@ -408,6 +492,7 @@ class Catalog:
         if not row:
             raise LookupError('图片未入典')
         result = dict(row)
+        result['style_key'] = result.pop('style_id')
         for field in ('characters', 'parameters'):
             result[field] = json.loads(result[field])
         return result
@@ -417,7 +502,7 @@ class Catalog:
             raise ValueError('词条标识无效')
         if type(trashed) is not bool:
             raise ValueError('请选择删除或恢复')
-        field = 'digest' if kind == 'image' else 'style_key'
+        field = 'digest' if kind == 'image' else 'style_id'
         with self.db() as connection:
             connection.execute('BEGIN IMMEDIATE')
             root = self.get_source(connection)['originals']
@@ -434,7 +519,7 @@ class Catalog:
             raise ValueError('词条标识无效')
         with self.db() as connection:
             root = self.get_source(connection)['originals']
-            field = 'digest' if kind == 'image' else 'style_key'
+            field = 'digest' if kind == 'image' else 'style_id'
             if not connection.execute(LIBRARY + f'SELECT 1 FROM library WHERE {field}=? LIMIT 1', (root, key)).fetchone():
                 raise LookupError('词条未入典')
             current = connection.execute('SELECT * FROM edits WHERE kind=? AND key=?', (kind, key)).fetchone()
@@ -449,7 +534,7 @@ class Catalog:
             if 'cover' in values and kind == 'style':
                 cover = values['cover']
                 if not isinstance(cover, str) or (cover and (not KEY.fullmatch(cover) or not connection.execute(
-                    LIBRARY + 'SELECT 1 FROM library WHERE digest=? AND style_key=? AND present=1 AND image_removed IS NULL',
+                    LIBRARY + 'SELECT 1 FROM library WHERE digest=? AND style_id=? AND present=1 AND image_removed IS NULL',
                     (root, cover, key)
                 ).fetchone())):
                     raise ValueError('这张图片暂时无法设为封面')

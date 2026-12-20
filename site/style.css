@@ -140,6 +140,29 @@ dialog::backdrop { background: #131f32a0; }
 .detail-information { display: grid; gap: 13px; align-content: start; min-width: 0; }
 .detail-control { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
 .detail-control a { text-decoration: none; }
+.version-panel { border: 1px solid var(--line); border-radius: 10px; padding: 10px; min-width: 0; }
+.version-panel .prompt-head { flex-wrap: wrap; }
+.version-list { position: relative; display: grid; gap: 5px; margin-top: 8px; max-height: 236px; overflow-y: auto; }
+.version-choice {
+  display: grid; grid-template-columns: 33px minmax(0, 1fr) auto; gap: 9px; align-items: center;
+  min-width: 0; text-align: left; border: 1px solid transparent; border-radius: 8px; padding: 5px 8px;
+  background: white; color: var(--ink); font-size: .86rem;
+}
+.version-choice:hover { background: #f4f7f9; }
+.version-choice:focus-visible { outline-offset: -3px; }
+.version-choice[aria-current] { background: #eaf6f3; border-color: #73aea3; color: var(--accent); }
+.version-choice .picture { border-radius: 4px; overflow: hidden; }
+.version-choice .picture span { font-size: 0; }
+.version-label { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.version-label .muted, .version-count { font-size: .78rem; }
+.version-count { font-variant-numeric: tabular-nums; }
+.version-reset { background: none; color: var(--accent); padding: 6px 0 0; border: 0; font-size: .82rem; }
+.related-styles { min-width: 0; }
+.related-row { display: grid; align-items: center; grid-template-columns: minmax(0, 1fr) auto; gap: 4px; }
+.related-row > .soft { font-size: .8rem; padding: 4px 8px; min-height: 33px; }
+.related-recipe { grid-column: 1/-1; min-width: 0; border: 0; padding: 0 8px 6px; font-size: .8rem; }
+.related-recipe pre { margin: 6px 0; }
+.related-row + .related-row { border-top: 1px solid var(--line); padding-top: 5px; }
 .prompt-pane { padding: 9px 11px; border: 1px solid var(--line); border-radius: 8px; background: #f8fafc; min-width: 0; }
 .prompt-head { display: flex; justify-content: space-between; align-items: center; gap: 7px; }
 .prompt-head strong { font-size: .94rem; }

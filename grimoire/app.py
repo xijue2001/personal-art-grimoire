@@ -223,7 +223,8 @@ class Handler(BaseHTTPRequestHandler):
                 cover = catalog.image(entry['digest'])
                 recipe = {field: cover[field] for field in ('positive', 'negative', 'raw_positive', 'characters', 'parameters')}
                 return {'entry': entry, 'models': result['models'], 'recipe': recipe,
-                        'candidates': catalog.images(model=model, page=page, style=style) if 'candidates' in params else None}
+                        'variants': result['variants'], 'similar': result['similar'],
+                        'candidates': catalog.images(page=page, style=entry['style_key']) if 'candidates' in params else None}
         raise LookupError('页面不存在')
 
     def get(self):
@@ -254,6 +255,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(catalog.start_scan(), HTTPStatus.ACCEPTED)
         elif path == '/api/edit':
             self.send_json(catalog.update_edit(values.get('kind', ''), values.get('key', ''), values))
+        elif path == '/api/style-group':
+            self.send_json(catalog.change_group(values.get('action'), values.get('key'), values.get('other')))
         elif path == '/api/trash':
             self.send_json(catalog.set_trash(values.get('kind'), values.get('key'), values.get('trashed')))
         else:

@@ -167,11 +167,14 @@ function favoriteButton(item, kind, refresh) {
 function card(item, style) {
   const title = style ? styleTitle(item) : imageTitle(item);
   const node = element("article", "card");
-  const main = button("", () => style ? openStyle(item.style_key, $("model").value) : openImage(item.digest), "card-main");
+  const main = button("", () => style ? openStyle(item.style_key) : openImage(item.digest), "card-main");
   const caption = element("div", "card-caption");
   const model = item.model_version || item.model.replace(/^NovelAI Diffusion /, "NAI ");
   caption.append(element("strong", "", title), metadataLine(style
-    ? [[model, true], ["命中 " + item.matches + " 张", false], [item.pinned === item.digest ? "封面已固定" : "", false]]
+    ? [[model, true], ["共 " + item.group_matches + " 张", false],
+      [item.variant_count > 1 ? item.variant_count + " 个版本" : "", true],
+      [item.similar_count ? "相似 " + item.similar_count + " 组" : "", false],
+      [item.pinned === item.digest ? "封面已固定" : "", false]]
     : [[model, true], [!item.present ? "原图缺失" : !item.has_prompt ? "待补词" : "", false]]));
   main.append(picture(item, title), caption);
   const controls = element("div", "card-actions");
@@ -460,10 +463,18 @@ function switchView(view) {
   const style = view === "styles";
   $("query").value = "";
   $("filter").value = "";
+  $("filter").querySelectorAll("[data-styles]").forEach((option) => option.remove());
+  if (style) {
+    for (const [text, value] of [["含变体", "variants"], ["有相似串", "similar"]]) {
+      const option = new Option(text, value);
+      option.dataset.styles = "";
+      $("filter").append(option);
+    }
+  }
   $("filter").querySelector('option[value="pending"]').hidden = style;
   $("model").options[0].textContent = style ? "全部 NAI" : "不限模型";
   $("page-title").textContent = style ? "画师串" : "图鉴";
-  $("page-summary").textContent = style ? "每组画师串显示一张代表图。" : "按提示词查找本机作品。";
+  $("page-summary").textContent = style ? "同模型的相近配方合为一张卡片，点开可切换版本。" : "按提示词查找本机作品。";
   $("query").placeholder = style ? "搜画师名或画师串，多个条件用逗号隔开" : "搜提示词，多个条件用逗号隔开";
   $("query").setAttribute("aria-label", style ? "搜索画师串" : "搜索图鉴");
   for (const tab of document.querySelectorAll("[data-view]")) {
@@ -538,7 +549,7 @@ function askRemoval(kind, key) {
   const isStyle = kind === "style";
   $("remove-title").textContent = isStyle ? "删除画师串" : "删除图片";
   $("remove-description").textContent = isStyle
-    ? "这组画师串会移到法典回收站。同组图片仍可在图鉴查看。"
+    ? "仅将当前版本移到回收站，其他版本保留。图片仍可在图鉴查看。"
     : "这张图片会从法典图鉴和同组例图移到回收站。共享原图和缩略图仍保存在原目录。";
   $("remove-dialog").showModal();
 }
@@ -714,6 +725,67 @@ async function saveCover(key, digest, model, choose = false) {
   }
 }
 
+async function changeGroup(item, action, other) {
+  const message = {
+    merge: "将当前组与「" + (other ? styleTitle(other) : "") + "」所在组共 " +
+      (item.variant_count + (other?.group_size || 0)) + " 个版本合并展示？各自的配方和封面都会保留。",
+    split: "将「" + styleTitle(item) + "」单独展示？再次扫描时会保留此次拆分。",
+    auto: "清除当前组的手动分组，按画师顺序和权重重新匹配？"
+  }[action];
+  if (!window.confirm(message)) return;
+  const request = detailRequest;
+  await api("/api/style-group", {key: item.style_key, action, other: other?.style_key});
+  if (request === detailRequest && $("item-dialog").open) await openStyle(item.style_key);
+  await refreshState();
+  await loadList();
+  toast({merge: "已合并展示", split: "当前版本已单独展示", auto: "已恢复自动分组"}[action]);
+}
+
+function versionChoice(version, description, selected) {
+  const control = button("", () => openStyle(version.style_key), "version-choice");
+  const title = styleTitle(version);
+  const text = element("span", "version-label");
+  text.append(element("strong", "", (version.favorite ? "★ " : "") + title),
+    element("span", "muted", description));
+  control.append(picture(version, ""), text, element("span", "version-count", version.matches + " 张"));
+  if (selected) control.setAttribute("aria-current", "true");
+  return control;
+}
+
+function appendVersions(info, {entry, variants, similar}) {
+  if (variants.length > 1 || entry.manual) {
+    const panel = element("section", "version-panel");
+    const header = element("div", "prompt-head");
+    header.append(element("strong", "", variants.length > 1
+      ? "本组 " + variants.length + " 个版本 · " + entry.group_matches + " 张" : "已单独展示"));
+    if (variants.length > 1) header.append(button("拆分当前版本", () => changeGroup(entry, "split")));
+    panel.append(header);
+    if (variants.length > 1) {
+      const list = element("div", "version-list");
+      variants.forEach((v) => list.append(versionChoice(v, v.difference, v.style_key === entry.style_key)));
+      panel.append(list);
+    }
+    if (entry.manual) panel.append(button("恢复自动分组", () => changeGroup(entry, "auto"), "version-reset"));
+    info.append(panel);
+  }
+  if (!similar.length) return;
+  const section = element("details", "related-styles");
+  section.append(element("summary", "", "相似画师串 · " + similar.length + " 组"));
+  const list = element("div", "version-list");
+  for (const candidate of similar) {
+    const row = element("div", "related-row");
+    const description = (variants.length > 1 ? "与 " + candidate.source + " 相比，" : "") + candidate.reason;
+    row.append(versionChoice(candidate, description, false),
+      button("合并两组", () => changeGroup(entry, "merge", candidate)));
+    const preview = element("details", "related-recipe");
+    preview.append(element("summary", "", "对照画师串"), element("pre", "", candidate.artist_text));
+    row.append(preview);
+    list.append(row);
+  }
+  section.append(list);
+  info.append(section);
+}
+
 async function openStyle(key, model = "", choose = false) {
   const request = beginDetail("画师串详情");
   try {
@@ -721,6 +793,8 @@ async function openStyle(key, model = "", choose = false) {
     const data = await api("/api/styles/" + key + "?" + query);
     if (request !== detailRequest || !$("item-dialog").open) return;
     const item = data.entry;
+    key = item.style_key;
+    model = item.model_version;
     const title = styleTitle(item);
     $("item-title").textContent = title;
     const layout = element("div", "detail");
@@ -731,33 +805,37 @@ async function openStyle(key, model = "", choose = false) {
       button("删除这张图片", () => askRemoval("image", item.digest), "soft danger"));
     visual.append(photoControls);
     const info = element("div", "detail-information");
-    info.append(metadataLine([[item.model_version || item.model, true], ["命中 " + item.matches + " 张", false],
+    info.append(metadataLine([[item.model_version || item.model, true], ["当前版本 " + item.matches + " 张", false],
       [item.pinned === item.digest ? "封面已固定" : "自动封面", false]]));
-    if (model || data.models.length > 1) {
+    if (data.models.length > 1) {
       const namedModels = element("select");
       namedModels.setAttribute("aria-label", "例图模型");
-      namedModels.append(new Option("全部 NAI", ""), ...data.models.map(
-        (row) => new Option(row.model + "（" + row.matches + " 张）", row.model)));
-      namedModels.value = model;
-      namedModels.addEventListener("change", () => openStyle(key, namedModels.value, choose));
+      namedModels.append(...data.models.map(
+        (row) => new Option(row.model + "（" + row.matches + " 张）", row.style_key)));
+      namedModels.value = key;
+      namedModels.addEventListener("change", () => openStyle(namedModels.value, "", choose));
       info.append(namedModels);
     }
+    appendVersions(info, data);
     appendPrompt(info, "画师串", item.artist_text);
     const controls = element("div", "detail-control");
     controls.append(button(choose ? "收起同组图片" : "挑选封面", () => openStyle(key, model, !choose)), favoriteButton(item, "style", loadList));
     if (item.pinned) controls.append(button("取消固定封面", () => saveCover(key, "", model, choose)));
-    controls.append(button("删除画师串", () => askRemoval("style", key), "soft danger"));
+    controls.append(button(item.variant_count > 1 ? "删除当前版本" : "删除画师串", () => askRemoval("style", key), "soft danger"));
     info.append(controls);
     appendRecipe(info, data.recipe, true);
     info.append(editing(item, "style"));
     layout.append(visual, info);
     $("item-body").replaceChildren(layout);
+    const active = info.querySelector(".version-choice[aria-current]");
+    if (active) active.parentElement.scrollTop = active.offsetTop - active.parentElement.clientHeight / 2;
+    $("item-dialog").scrollTop = 0;
     if (choose) {
       const section = element("section", "candidates");
       const cards = element("div", "cards");
       const footer = element("div", "feed-status");
       footer.setAttribute("role", "status");
-      section.append(element("h3", "", "同组图片"), cards, footer);
+      section.append(element("h3", "", "当前版本的图片"), cards, footer);
       $("item-body").append(section);
       coverFeed = createFeed(cards, footer, {
         root: $("item-dialog"),
